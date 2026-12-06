@@ -1,0 +1,198 @@
+"""Incident traces and paired electric/magnetic aperture loads for P1 DG."""
+import numpy as np
+from scipy.linalg import eigh
+
+from FDTD_common.broadband import (align_modal_anchor_phases, synthesize_modal_drives,
+                                  validate_frequency_mode_pairs)
+
+
+def parameters(source):
+    return (source["t0"], source["tw"], -1 if source["f_min"] is None else source["f_min"],
+            source["f_max"])
+
+
+def waveform(s, t):
+    center, width, low, high = parameters(s)
+    pulse = np.exp(-((t-center)/width)**2)
+    if low < 0:
+        return s["amplitude"]*pulse
+    if low == high:
+        pulse = -np.expm1(-np.maximum(0, (t-center)*high)**3)
+    return s["amplitude"]*pulse*np.sin(np.pi*(low+high)*(t-center))
+
+
+def _incident_faces(sim, source, faces):
+    mesh = sim.mesh
+    lo, hi = source["bounds"]
+    inside = np.all((mesh.centers >= lo) & (mesh.centers <= hi), axis=1)
+    mates = mesh.mates
+    if np.any((mates < 0) & inside[:, None]):
+        raise ValueError("The TF/SF box must be surrounded by scattered-field elements")
+    cross = (mates >= 0) & (inside[:, None] != inside[np.maximum(mates, 0)//3])
+    cells, sides = np.where(cross)
+    if not cells.size:
+        raise ValueError("TF/SF box encloses no mesh interface")
+    medium = sim.relative[cells[0]]
+    if (not np.allclose(sim.relative[cells], medium) or sim.wall[cells].any()
+            or sim.damping[cells].any() or any(int(c) in sim._dispersive for c in cells)):
+        raise ValueError("The TF/SF interface needs one lossless nondispersive background")
+    direction = np.array([np.cos(source["angle"]), np.sin(source["angle"])])
+    speed = sim.c0*np.sqrt(np.sum(direction**2/medium[1:])/medium[0])
+    q = sim.c0*direction/(speed*medium[1:])
+    for cell, face in zip(cells, sides):
+        signed = source["amplitude"]*(1 if inside[cell] else -1)
+        normal = mesh.normal[cell, face]
+        for a, vertex in enumerate(mesh.face_vertices[face]):
+            params = list(parameters(source))
+            params[0] += mesh.nodes[cell, vertex] @ direction/speed
+            faces[3*cell+face].append((*params, signed, signed*(q@normal), signed*q[0], a))
+
+
+def _aperture_modes(sim, source, axis, frequencies, indices):
+    """Galerkin transverse Helmholtz pencil for the actual aperture materials."""
+    segments = source["locations"]
+    guess = source["eig_guess"]
+    lengths = np.array([item[2] for item in segments])
+    cells = np.array([item[0] for item in segments])
+    # Uniform cross-section nodes plus actual material transitions. Mesh-edge
+    # intersections in homogeneous material can be arbitrarily close together.
+    edges = np.r_[0., np.cumsum(lengths)]
+    nominal = (sim.dy, sim.dx)[axis]
+    uniform = np.linspace(0., edges[-1], max(3, round(edges[-1]/nominal)+1))
+    changes = (np.any(np.diff(sim.relative[cells], axis=0) != 0, axis=1)
+               | (np.diff(sim.wall[cells]) != 0))
+    candidates = np.unique(np.r_[uniform, edges[1:-1][changes]])
+    nodes = candidates[np.r_[True, np.diff(candidates) > nominal*1e-7]]
+    nodes[-1] = edges[-1]
+    midpoints = (nodes[:-1]+nodes[1:])/2
+    material_cells = cells[np.searchsorted(edges[1:], midpoints)]
+    n = len(nodes)
+    base = np.array([[2., 1.], [1., 2.]])/6
+    stiff = np.zeros((n, n))
+    mass = np.zeros_like(stiff)
+    longitudinal = np.zeros_like(stiff)
+    live = np.zeros(n, bool)
+    fixed = np.zeros(n, bool)
+    scalar_wall = sim._wall_code("PEC")
+    ends = [pos[1-axis] for pos in source["bounds"]]
+    domain = (sim.y_range, sim.x_range)[axis]
+    exterior = np.isclose(ends, [0., domain], rtol=0, atol=1e-12*domain)
+    periodic = all(exterior) and "yx"[axis] in sim.periodic
+    for side, node in enumerate((0, -1)):
+        wall = sim.boundaries[2*(1-axis)+side] if exterior[side] else scalar_wall
+        fixed[node] = wall == 1 and not periodic
+    for i, (cell, length) in enumerate(zip(material_cells, np.diff(nodes))):
+        block = slice(i, i+2)
+        if sim.wall[cell]:
+            if sim.wall[cell] == 1:
+                fixed[block] = True
+            continue
+        live[block] = True
+        material = sim.relative[cell]
+        mass[block, block] += length*base*material[0]
+        longitudinal[block, block] += length*base/material[axis+1]
+        stiff[block, block] += np.array([[1., -1.], [-1., 1.]])/(length*material[2-axis])
+    expand = np.arange(n)
+    if periodic:
+        expand[-1] = 0
+        transform = np.eye(n-1)[expand]
+        mass, longitudinal, stiff = (transform.T @ a @ transform for a in (mass,longitudinal,stiff))
+        live[0] |= live[-1]
+        fixed[0] |= fixed[-1]
+        live, fixed = live[:-1], fixed[:-1]
+    active = np.flatnonzero(live & ~fixed)
+    if not active.size:
+        raise ValueError("Port has no active transverse degrees of freedom")
+    sub = np.ix_(active, active)
+    profiles, effective = [], []
+    for frequency, index in zip(frequencies, indices):
+        k = 2*np.pi*frequency/sim.c0
+        beta2, vectors = eigh(k*k*mass[sub]-stiff[sub], longitudinal[sub])
+        propagating = np.flatnonzero(beta2 > 1e-12*k*k)[::-1]
+        if guess is not None:
+            propagating = propagating[np.argsort(abs(np.sqrt(beta2[propagating])/k-guess))]
+        if index < 0 or index >= len(propagating):
+            raise ValueError(f"Mode {index} is cut off or unavailable at {frequency:g} Hz")
+        j = propagating[index]
+        p = np.zeros(len(live))
+        p[active] = vectors[:, j]
+        p = p[expand]
+        p /= p[np.argmax(abs(p))]
+        effective.append(np.sqrt(beta2[j])/k)
+        profiles.append(np.interp(edges, nodes, p))
+        if source.get("_preview_modes"):
+            from matplotlib import pyplot as plt
+            fig, ax = plt.subplots()
+            for mi in sorted(set(range(min(source["modes_to_show"], len(propagating)))) | {int(index)}):
+                profile = np.zeros(len(live))
+                profile[active] = vectors[:, propagating[mi]]
+                profile /= profile[np.argmax(abs(profile))]
+                ax.plot(nodes, profile[expand], label=f"Mode {mi}")
+            ax.set(xlabel="Distance along aperture (m)", ylabel=sim.components[0][0],
+                   title=f"{frequency/1e9:g} GHz")
+            ax.legend()
+            plt.show()
+    return np.array(profiles), np.array(effective), cells, lengths
+
+
+def _modal_loads(sim, source, rows, sampled):
+    axis = 0 if source["kind"] == "waveguide-x" else 1
+    segments = source["locations"]
+    if source["broadband"]:
+        freqs, indices = validate_frequency_mode_pairs(source["frequency_mode_pairs"],
+            f_min=source["f_min"], f_max=source["f_max"], dt=sim.dt)
+    else:
+        high, low = source["f_max"], source["f_min"]
+        freqs = np.array([high if low is None else (low+high)/2])
+        indices = [source["mode_index"]]
+    modes, neff, cells, lengths = _aperture_modes(sim, source, axis, freqs, indices)
+    # Two Gauss points integrate the P1 test function times the P1 port profile.
+    xi = np.array([.5-.5/np.sqrt(3.), .5+.5/np.sqrt(3.)])
+    p = ((1-xi)*modes[:, :-1, None]+xi*modes[:, 1:, None]).reshape(len(freqs), -1)
+    q = p*neff[:, None]/np.repeat(sim.relative[cells, axis+1], 2)
+    p[:, np.repeat(sim.wall[cells] != 0, 2)] = 0.
+    q[:, np.repeat(sim.wall[cells] != 0, 2)] = 0.
+    weights = np.repeat(lengths/2, 2)
+    source["aperture"] = np.sum(p[0]*q[0]*weights)
+    source["n_eff"] = float(neff[0])
+    source["mode_positions"] = (np.cumsum(lengths)[:, None]-lengths[:, None]*(1-xi)).ravel()
+    source["scalar_profile"], source["normal_flux_profile"] = p[0], q[0]
+    if source["broadband"]:
+        p, q, _ = align_modal_anchor_phases(p, q)
+        t = np.arange(sim.Nt)*sim.dt
+        data = synthesize_modal_drives(time=t, waveform=waveform(source,t), frequencies=freqs,
+            electric_profiles=p, magnetic_profiles=q, n_effs=neff, half_cell=0., c0=sim.c0,
+            magnetic_time_offset=0.)
+        scalar, flux = data["electric"], data["magnetic"]
+        source.update(broadband_frequencies=freqs, broadband_mode_indices=indices,
+                      broadband_n_effs=neff, broadband_reference_drive=data["reference"],
+                      modal_weights=weights, modal_scalar=p, modal_flux=q)
+    offset = sum(map(len, sampled))
+    for i, (cell, midpoint, length) in enumerate(segments):
+        if sim.wall[cell]:
+            continue
+        for a, x in enumerate(xi):
+            vertex = midpoint + (x-.5)*length*sim.mesh.grad[cell, :, 1-axis]
+            load = 3*(4*vertex-1)*length*.5*sim.c0/sim.mesh.volume[cell]
+            position = 2*i+a
+            for component in (0, axis+1):
+                rate = np.zeros((3, 3))
+                rate[:, component] = load/sim.relative[cell, component]
+                if source["broadband"]:
+                    data = flux[:, position] if component == 0 else scalar[:, position]
+                    params = (0., -sim.dt, offset, len(data))
+                    sampled.append(data)
+                    offset += len(data)
+                else:
+                    profile = q if component == 0 else p
+                    rate *= source["amplitude"]*profile[0, position]
+                    params = parameters(source)
+                rows[cell].append(np.r_[params, rate.ravel()])
+    source["_preview_modes"] = False
+
+
+def advanced_loads(sim, source, rows, face_rows, sampled):
+    if source["kind"] == "sftf":
+        _incident_faces(sim, source, face_rows)
+    else:
+        _modal_loads(sim, source, rows, sampled)

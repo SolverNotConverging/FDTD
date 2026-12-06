@@ -100,7 +100,7 @@ def interpolate_modal_anchors(anchor_frequencies, anchor_values, frequencies):
 
 
 def synthesize_modal_drives(*, time, waveform, frequencies, electric_profiles,
-                            magnetic_profiles, n_effs, half_cell, c0):
+                            magnetic_profiles, n_effs, half_cell, c0, magnetic_time_offset=None):
     """
     Synthesize real Yee-time aperture drives from modal frequency anchors.
 
@@ -108,7 +108,8 @@ def synthesize_modal_drives(*, time, waveform, frequencies, electric_profiles,
     interpolated onto every real-FFT bin inside the anchor interval. Electric
     samples are evaluated at ``time``. Magnetic samples include the existing
     solver convention: an advance of ``dt/2`` in time and a
-    frequency-dependent propagation phase through ``half_cell``.
+    frequency-dependent propagation phase through ``half_cell``. Collocated DG
+    fields use zero temporal and spatial offsets.
     """
     time = np.asarray(time, dtype=float)
     waveform = np.asarray(waveform, dtype=float)
@@ -129,6 +130,7 @@ def synthesize_modal_drives(*, time, waveform, frequencies, electric_profiles,
         raise ValueError("At least two time samples are required.")
 
     dt = float(time[1] - time[0])
+    magnetic_offset = dt/2 if magnetic_time_offset is None else float(magnetic_time_offset)
     fft_frequencies = np.fft.rfftfreq(time.size, d=dt)
     source_spectrum = np.fft.rfft(waveform)
     active = (
@@ -150,7 +152,7 @@ def synthesize_modal_drives(*, time, waveform, frequencies, electric_profiles,
     interpolated_beta = np.interp(modal_frequencies, frequencies, anchor_beta)
     omega = 2.0 * np.pi * modal_frequencies
     magnetic_phase = np.exp(
-        1j * (omega * dt / 2.0 + interpolated_beta * float(half_cell)))
+        1j * (omega * magnetic_offset + interpolated_beta * float(half_cell)))
 
     aperture = electric_profiles.shape[1]
     electric_spectrum = np.zeros(
@@ -176,7 +178,7 @@ def synthesize_modal_drives(*, time, waveform, frequencies, electric_profiles,
     anchor_source_spectrum = dt * (analysis @ waveform)
     anchor_magnetic_phase = np.exp(
         1j * (
-            2.0 * np.pi * frequencies * dt / 2.0
+            2.0 * np.pi * frequencies * magnetic_offset
             + anchor_beta * float(half_cell)
         )
     )

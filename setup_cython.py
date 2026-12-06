@@ -11,6 +11,8 @@ from setuptools import Extension, find_packages, setup
 ROOT = Path(__file__).resolve().parent
 
 extensions = [
+    Extension("DGTD_common._kernel", [str(ROOT / "DGTD_common/cython_kernel.pyx")],
+              include_dirs=[str(ROOT / "DGTD_common")], depends=[str(ROOT / "DGTD_common/maxwell.h")]),
     Extension("FDTD_common._compiled_2d", [str(ROOT / "FDTD_common/compiled_2d.pyx")],
               include_dirs=[np.get_include()],
               libraries=[] if sys.platform == 'win32' else ['dl']),
@@ -29,7 +31,8 @@ extensions = [
 setup(
     name="fdtd-cython-kernels",
     version="0.3.0",
-    packages=find_packages(include=["FDTD_1D*", "FDTD_2D_Ez*", "FDTD_2D_Hz*", "FDTD_2D_GR*", "legacy*", "FDTD_3D*", "FDTD_common*"]),
+    packages=find_packages(include=["FDTD_1D*", "FDTD_2D_Ez*", "FDTD_2D_Hz*", "FDTD_2D_GR*", "legacy*", "FDTD_3D*", "FDTD_common*", "DGTD*"]),
+    package_data={"DGTD_common": ["maxwell.h", "kernels.cu"]},
     ext_modules=cythonize(extensions, language_level=3,
                           build_dir=str(ROOT / "build" / "cython")),
 )

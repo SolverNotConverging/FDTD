@@ -11,7 +11,12 @@ solvers with their stable top-level Python imports.
 | 1D: Ey, Hx | `from FDTD_1D import FDTD_1D` | [1D guide](FDTD_1D/README.md) |
 | 2D TMz: Ez, Hx, Hy | `from FDTD_2D_Ez import FDTD_2D_Ez` | [Ez guide](FDTD_2D_Ez/README.md) |
 | 2D TEz: Hz, Ex, Ey | `from FDTD_2D_Hz import FDTD_2D_Hz` | [Hz guide](FDTD_2D_Hz/README.md) |
+| DGTD 1D: Ey, Hx | `from DGTD_1D import DGTD_1D` | [DGTD guide](DGTD_common/README.md) |
+| DGTD 2D TMz: Ez, Hx, Hy | `from DGTD_2D_Ez import DGTD_2D_Ez` | [DGTD guide](DGTD_common/README.md) |
+| DGTD 2D TEz: Hz, Ex, Ey | `from DGTD_2D_Hz import DGTD_2D_Hz` | [DGTD guide](DGTD_common/README.md) |
 | 3D: all six components | `from FDTD_3D import FDTD_3D` | [3D guide](FDTD_3D/README.md) |
+
+The DGTD solvers use interval or Gmsh triangle meshes, dyadic local time stepping, and native Cython or CUDA kernels.
 
 The Cartesian solvers support material-first geometry, anisotropy and loss,
 Debye/Drude/Lorentz dispersion, PEC/PMC boundaries, sources, monitors, and

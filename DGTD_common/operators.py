@@ -1,0 +1,93 @@
+"""Assemble P1 face lifts, impedance traces, and dyadic time-step groups."""
+import numpy as np
+
+
+def _periodic_faces(mesh, mates, axes):
+    """Match translated boundary edges and retain their endpoint permutation."""
+    dim = mesh.points.shape[1]
+    m = dim + 1
+    for d, axis in enumerate("xy"[:dim]):
+        if axis not in axes:
+            continue
+        lo, hi = mesh.points[:, d].min(), mesh.points[:, d].max()
+        tol = (hi - lo) * 1e-10
+        sides = [[], []]
+        for c, f in zip(*np.where(mates == -1)):
+            xyz = mesh.nodes[c, mesh.face_vertices[f]]
+            for side, coord in enumerate((lo, hi)):
+                if np.all(abs(xyz[:, d] - coord) <= tol):
+                    tangential = np.delete(xyz, d, axis=1).ravel()
+                    sides[side].append((tuple(sorted(tangential)), c*m+f))
+        low, high = map(sorted, sides)
+        if not low or len(low) != len(high):
+            raise ValueError(f"Periodic {axis} boundaries need matching faces")
+        for (a, i), (b, j) in zip(low, high):
+            if not np.allclose(a, b, rtol=0, atol=1e-10*np.ptp(mesh.points, axis=0).max()):
+                raise ValueError(f"Periodic {axis} boundaries need matching vertices")
+            mates.flat[i], mates.flat[j] = j, i
+
+
+def assemble(sim, pole_rates):
+    mesh = sim.mesh
+    count, m, dim = mesh.nodes.shape
+    speed = sim.c0 / sim.relative
+    loss = sim.damping
+    active = sim.wall == 0
+    if not active.any():
+        raise ValueError("The mesh contains no propagating elements")
+    speed_max = np.sqrt(speed[:, 0] * speed[:, 1:].max(axis=1))
+    # Conservative P1 CFL using volume / total face measure, including losses.
+    rate = speed_max * mesh.face_ratio.sum(axis=1) + loss.max(axis=1) + pole_rates
+    if sim.pml is not None:
+        rate += sim.pml[:, :, 2].max(axis=1)
+    limit = 0.45 / rate
+    dt = sim._requested_dt or min(limit[active].max(), 0.05/sim.f_max)
+    levels = np.zeros(count, dtype=int)
+    levels[active] = np.maximum(0, np.ceil(np.log2(dt / limit[active]) - 1e-12)).astype(int)
+    if levels.max() > 30:
+        raise ValueError("dt requires more than 30 local subcycling levels")
+    ticks = 1 << int(levels.max())
+    period = (ticks >> levels).astype(np.int32)
+    mates = mesh.mates.copy()
+    if any(a not in "xy"[:dim] for a in sim.periodic):
+        raise ValueError("Invalid periodic axis")
+    _periodic_faces(mesh, mates, sim.periodic)
+    c, f = np.indices(mates.shape)
+    other = np.maximum(mates, 0) // m
+    bc = np.zeros_like(mates)
+    exterior = mates < 0
+    for i, j in zip(*np.where(exterior)):
+        normal = mesh.normal[i, j]
+        axis = int(np.argmax(abs(normal)))
+        bc[i, j] = sim.boundaries[2*axis + int(normal[axis] > 0)]
+    bc[~exterior] = sim.wall[other[~exterior]]
+    other = np.where(bc, c, other)
+    vertices = mesh.face_vertices[f]
+    remote = mesh.face_vertices[np.maximum(mates, 0) % m].copy()
+    if dim == 2:
+        # Compare oriented tangents; also works for translated periodic pairs.
+        edge = mesh.nodes[c, vertices[:, :, 1]] - mesh.nodes[c, vertices[:, :, 0]]
+        remote_edge = mesh.nodes[other, remote[:, :, 1]] - mesh.nodes[other, remote[:, :, 0]]
+        reverse = np.sum(edge * remote_edge, axis=-1) < 0
+        remote[reverse] = remote[reverse, ::-1]
+    remote = np.where(bc[:, :, None] != 0, vertices, remote)
+    links = np.concatenate((other[:, :, None], bc[:, :, None], vertices, remote), axis=2)
+    normal = mesh.normal
+    def impedance(index):
+        return np.sqrt(speed[index, 0] / np.sum(normal**2 * speed[index, 1:], axis=2))
+    # M_K^{-1} R_f^T M_f for the linear simplex basis.
+    inverse_mass = m*((m+1)*np.eye(m) - np.ones((m, m)))
+    face_mass = (np.eye(dim) + np.ones((dim, dim))) / (dim*m)
+    lift = np.stack([inverse_mass[:, v] @ face_mass for v in mesh.face_vertices])
+    lift = mesh.face_ratio[:, :, None, None] * lift
+    geom = np.concatenate((normal, impedance(c)[:, :, None], impedance(other)[:, :, None],
+                           lift.reshape(count, m, m*dim)), axis=2)
+    face_period = np.minimum(period[:, None], period[other])
+    def groups(periods, mask):
+        return [(int(p), np.flatnonzero((periods == p) & mask).astype(np.int32))
+                for p in np.unique(periods[mask])]
+    sim.dt = float(dt)
+    sim.lts_levels = levels
+    sim.local_dt = dt / (1 << levels)
+    return (ticks, groups(period, active), groups(face_period, np.broadcast_to(active[:, None], mates.shape)),
+            [mesh.grad, speed, loss, geom, period, links.astype(np.int32)])

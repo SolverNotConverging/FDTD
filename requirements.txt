@@ -1,6 +1,7 @@
 # Dependencies for all solver families and examples.
 numpy>=1.24
 scipy>=1.10
+gmsh>=4.11
 matplotlib
 tqdm
 numba
