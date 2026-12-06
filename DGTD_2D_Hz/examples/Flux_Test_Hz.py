@@ -1,23 +1,32 @@
-"""Compare spectral power through two transverse planes of the same guide."""
-import matplotlib.pyplot as plt
+from pathlib import Path
 
 from DGTD_2D_Hz import DGTD_2D_Hz
 
-sim = DGTD_2D_Hz(x_range=.16, y_range=.06, Nx=48, Ny=18,
-                 f_max=8e9, Nt=480, dt=3e-12)
-sim.set_boundary(left="absorbing", right="absorbing", bottom="PEC", top="PEC")
-sim.add_PML(4, direction="x")
-sim.add_source("waveguide-x", x=.045, y=(0., .06), mode_index=1,
-               f_min=4e9, f_max=7e9, t0=280e-12, tw=80e-12)
-planes = [sim.add_line_monitor(x=x, y=(0., .06)) for x in (.075, .110)]
+dt = 0.5e-12  # Monitor sample interval. LTS sets each element's internal step.
+sim = DGTD_2D_Hz(x_range=14e-3, y_range=14e-3, Nx=140, Ny=140, f_min=50e9, f_max=120e9, Nt=480, dt=dt)
+sim.config(backend='cpu')
+sim.periodic = ''
 
-sim.run(record_stride=10)
+sim.add_rectangle(ER=[3, 3, 3], MR=1, y_position=(6e-3, 8e-3), x_position=(0e-3, 14e-3))
 
-fig, ax = plt.subplots()
-for plane, label in zip(planes, ("x = 75 mm", "x = 110 mm")):
-    flux = sim.calculate_line_monitor_power_fft(plane)
-    ax.plot(flux["freqs"]/1e9, flux["power"], label=label)
-ax.set(xlim=(2., 9.), xlabel="Frequency (GHz)", ylabel="Forward power per FFT bin")
-ax.legend()
-fig.tight_layout()
-animation = sim.show_animation(fps=30)
+sim.add_PML(pml_width=20, order=3, direction='xy', kappa_max=7, alpha_max=0.025)
+sim.mesh("Extremely Coarse")
+
+sim.add_source('waveguide-x', x=22, y=(4e-3, 10e-3), amplitude=1, mode_index=0, modes_to_show=3, is_show=0)
+
+sim.add_line_monitor(x=8e-3, y=(3e-3, 11e-3))
+sim.add_line_monitor(x=10e-3, y=(3e-3, 11e-3))
+
+sim.run(record_stride=6)
+
+checkpoint = Path("output") / "DGTD_2D_Hz" / "flux.pkl"
+checkpoint.parent.mkdir(parents=True, exist_ok=True)
+sim.save(checkpoint, include_histories=True)
+
+results_1 = sim.calculate_line_monitor_power_fft(monitor_index=0, window=None)
+results_2 = sim.calculate_line_monitor_power_fft(monitor_index=1, window=None)
+source_results = sim.calculate_source_power_fft(source_index=0)
+
+sim.plot_fft_results((results_1, results_2, source_results))
+
+animation = sim.show_animation(fps=30, dynamic_clim=False, clim_smooth=0.25)

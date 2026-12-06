@@ -72,17 +72,11 @@ Thumbs.db
 *.pkl
 
 # Compiled extension binaries
-**/rust_kernel/target/
 *.dylib
 *.dll
 *.pyd
 
 # Generated simulation outputs
-.gui-tools/
-.gui-deps/
-aqtinstall.log
-FDTD_2D/gui/build/
-FDTD_2D/gui/runs/
 output/
 *.npz
 *.h5

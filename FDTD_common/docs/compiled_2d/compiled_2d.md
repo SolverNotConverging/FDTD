@@ -51,9 +51,7 @@ Native output goes to process stderr (a terminal or redirected file);
 `contextlib.redirect_stderr` and notebook output widgets do not capture C stdio.
 Reference mode and the CUDA simulator use throttled `tqdm` when enabled.
 Use `progress=False` for quiet execution and minimum overhead, especially for
-very short runs. Measure your workload with `benchmarks/fdtd_2d/benchmark_2d_progress.py`.
-The [progress measurements](../../../benchmarks/fdtd_2d/reports/compiled_2d_progress_benchmark.md) report CPU/GPU
-overhead separately, including short runs and longer runs with live updates.
+very short runs.
 
 Graph instantiation rejects any captured node that is not a CUDA kernel,
 including memory copies, allocation nodes, and host callbacks.
@@ -92,20 +90,9 @@ during replay to enforce the zero-operation boundary independently.
 python setup_cython.py build_ext --inplace
 $env:FDTD_TEST_REAL_CUDA = "1"
 python -m unittest discover -s tests -v
-python benchmarks/fdtd_2d/benchmark_2d_compiled.py --steps 100 --repeats 3
 ```
 
 The CUDA simulator uses an explicit Python launch harness for kernel correctness;
 it cannot exercise driver graphs. Its statistics set `simulator=True` and report
 the Python dispatches. Real GPU tests cover graphs, resource cleanup, actual
 transfer/dispatch hooks, memory failure, and checkpoint continuation.
-
-The benchmark warms each case and reports medians for 120², 256², and 512² grids,
-both polarizations, nondispersive and mixed-pole media. By default it records a
-line monitor; `--history-stride 5` also measures full-field recording. Optional
-`--baseline-dir` accepts the three saved pre-migration solver/runtime files.
-For the baseline, the final phase includes both downloading and post-processing;
-the new runtime reports these separately. Timings are workload and machine dependent.
-
-The [measured results](../../../benchmarks/fdtd_2d/reports/compiled_2d_benchmark.md) include the original implementation,
-the final compiled runtimes, phase timings, and large-history memory costs.

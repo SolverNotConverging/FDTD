@@ -11,20 +11,22 @@ parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
 args = parser.parse_args()
 
 # Fit the slab faces exactly and refine only the dielectric region.
-z = np.r_[np.linspace(0., .035, 36), np.linspace(.035, .065, 91)[1:],
-          np.linspace(.065, .10, 36)[1:]]
-sim = DGTD_1D(z_range=.10, Nz=len(z)-1, nodes=z, f_max=8e9,
-              Nt=500, dt=2e-12, backend=args.backend)
+z = np.r_[np.linspace(0., .035, 6), np.linspace(.035, .065, 13)[1:],
+          np.linspace(.065, .10, 6)[1:]]
+sim = DGTD_1D(z_range=.10, Nz=100, f_max=8e9,
+              Nt=250, dt=4e-12, backend=args.backend)
 sim.add_material("slab", epsilon_r=2.2, sigma_e=.01, debye=[
     {"delta_epsilon": 1.0, "tau": 12e-12},
     {"delta_epsilon": .3, "tau": 40e-12},
 ])
 sim.add_object(material="slab", region=(.035, .065))
 sim.set_boundary("absorbing", "absorbing")
+sim.mesh(nodes=z)
 sim.add_source(src_position=.012, t0=160e-12, tw=40e-12)
 sim.add_point_monitor(.025)
 sim.add_point_monitor(.080)
-sim.run(record_stride=10)
+sim.plot_mesh(color_by="lts", unit="mm", show=False)
+sim.run(record_stride=3)
 
 print("Element time steps (ps):", np.unique(sim.local_dt)*1e12)
 fig, ax = plt.subplots()

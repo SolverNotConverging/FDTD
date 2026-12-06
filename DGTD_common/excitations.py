@@ -1,6 +1,7 @@
-"""Incident traces and paired electric/magnetic aperture loads for P1 DG."""
+"""Incident traces and paired electric/magnetic aperture loads for nodal DG."""
 import numpy as np
 from scipy.linalg import eigh
+from .basis import interval_quadrature, reference
 
 from FDTD_common.broadband import (align_modal_anchor_phases, synthesize_modal_drives,
                                   validate_frequency_mode_pairs)
@@ -26,7 +27,8 @@ def _incident_faces(sim, source, faces):
     lo, hi = source["bounds"]
     inside = np.all((mesh.centers >= lo) & (mesh.centers <= hi), axis=1)
     mates = mesh.mates
-    if np.any((mates < 0) & inside[:, None]):
+    outer = (mates < 0) & (getattr(mesh, "face_wall", 0) == 0)
+    if np.any(outer & inside[:, None]):
         raise ValueError("The TF/SF box must be surrounded by scattered-field elements")
     cross = (mates >= 0) & (inside[:, None] != inside[np.maximum(mates, 0)//3])
     cells, sides = np.where(cross)
@@ -42,32 +44,55 @@ def _incident_faces(sim, source, faces):
     for cell, face in zip(cells, sides):
         signed = source["amplitude"]*(1 if inside[cell] else -1)
         normal = mesh.normal[cell, face]
-        for a, vertex in enumerate(mesh.face_vertices[face]):
+        for a, vertex in enumerate(mesh.basis.faces[face]):
             params = list(parameters(source))
             params[0] += mesh.nodes[cell, vertex] @ direction/speed
             faces[3*cell+face].append((*params, signed, signed*(q@normal), signed*q[0], a))
 
 
-def _aperture_modes(sim, source, axis, frequencies, indices):
+def _aperture_modes(sim, source, axis, frequencies, indices, xi):
     """Galerkin transverse Helmholtz pencil for the actual aperture materials."""
     segments = source["locations"]
     guess = source["eig_guess"]
     lengths = np.array([item[2] for item in segments])
     cells = np.array([item[0] for item in segments])
+    wall_codes = np.where(cells < 0, -cells, sim.wall[np.maximum(cells, 0)])
+    live_cells = np.maximum(cells, 0)
     # Uniform cross-section nodes plus actual material transitions. Mesh-edge
     # intersections in homogeneous material can be arbitrarily close together.
     edges = np.r_[0., np.cumsum(lengths)]
     nominal = (sim.dy, sim.dx)[axis]
-    uniform = np.linspace(0., edges[-1], max(3, round(edges[-1]/nominal)+1))
-    changes = (np.any(np.diff(sim.relative[cells], axis=0) != 0, axis=1)
-               | (np.diff(sim.wall[cells]) != 0))
-    candidates = np.unique(np.r_[uniform, edges[1:-1][changes]])
-    nodes = candidates[np.r_[True, np.diff(candidates) > nominal*1e-7]]
-    nodes[-1] = edges[-1]
-    midpoints = (nodes[:-1]+nodes[1:])/2
-    material_cells = cells[np.searchsorted(edges[1:], midpoints)]
+    order = source.get("port_order", 1)
+    changes = (np.any(np.diff(sim.relative[live_cells], axis=0) != 0, axis=1)
+               | (np.diff(wall_codes) != 0))
+    # Align FEM element ends to injection segment ends so each quadrature panel
+    # sees one polynomial. Retain each distinct material or wall transition.
+    boundaries = np.r_[0., edges[1:-1][changes], edges[-1]]
+    breaks = [0.]
+    for lo, hi in zip(boundaries[:-1], boundaries[1:]):
+        count = max(1, round((hi-lo)/(order*nominal)))
+        targets = np.linspace(lo, hi, count+1)[1:-1]
+        for target in targets:
+            right = np.searchsorted(edges, target)
+            nearest = min(edges[right-1:right+1], key=lambda x: abs(x-target))
+            if breaks[-1] < nearest < hi:
+                breaks.append(nearest)
+        breaks.append(hi)
+    breaks = np.asarray(breaks)
+    if order == 1 and len(breaks) == 2:
+        midpoint = edges[1:-1][np.argmin(abs(edges[1:-1]-edges[-1]/2))]
+        breaks = np.array([0., midpoint, edges[-1]])
+    widths = np.diff(breaks)
+    nodes = np.r_[(breaks[:-1,None] + widths[:,None]*np.arange(order)/order).ravel(), breaks[-1]]
+    midpoints = (breaks[:-1]+breaks[1:])/2
+    material_segments = np.searchsorted(edges[1:], midpoints)
     n = len(nodes)
-    base = np.array([[2., 1.], [1., 2.]])/6
+    line = reference(1, order)
+    sequence = np.argsort(line.barycentric[:, 1])
+    block_order = np.ix_(sequence, sequence)
+    base = line.mass[block_order]
+    derivative = line.derivatives[0]
+    stiffness = (derivative.T @ line.mass @ derivative)[block_order]
     stiff = np.zeros((n, n))
     mass = np.zeros_like(stiff)
     longitudinal = np.zeros_like(stiff)
@@ -81,17 +106,18 @@ def _aperture_modes(sim, source, axis, frequencies, indices):
     for side, node in enumerate((0, -1)):
         wall = sim.boundaries[2*(1-axis)+side] if exterior[side] else scalar_wall
         fixed[node] = wall == 1 and not periodic
-    for i, (cell, length) in enumerate(zip(material_cells, np.diff(nodes))):
-        block = slice(i, i+2)
-        if sim.wall[cell]:
-            if sim.wall[cell] == 1:
+    for i, (segment, length) in enumerate(zip(material_segments, widths)):
+        cell = live_cells[segment]
+        block = slice(i*order, (i+1)*order+1)
+        if wall_codes[segment]:
+            if wall_codes[segment] == 1:
                 fixed[block] = True
             continue
         live[block] = True
         material = sim.relative[cell]
         mass[block, block] += length*base*material[0]
         longitudinal[block, block] += length*base/material[axis+1]
-        stiff[block, block] += np.array([[1., -1.], [-1., 1.]])/(length*material[2-axis])
+        stiff[block, block] += stiffness/(length*material[2-axis])
     expand = np.arange(n)
     if periodic:
         expand[-1] = 0
@@ -105,6 +131,12 @@ def _aperture_modes(sim, source, axis, frequencies, indices):
         raise ValueError("Port has no active transverse degrees of freedom")
     sub = np.ix_(active, active)
     profiles, effective = [], []
+    positions = (edges[:-1,None]+lengths[:,None]*xi).ravel()
+    parent = np.minimum(np.searchsorted(breaks[1:], positions), len(widths)-1)
+    x = (positions-breaks[parent])/widths[parent]
+    evaluation = line.values(np.column_stack((1-x, x)))[:, sequence]
+    local_nodes = order*parent[:,None]+np.arange(order+1)
+    source["port_element_edges"] = breaks
     for frequency, index in zip(frequencies, indices):
         k = 2*np.pi*frequency/sim.c0
         beta2, vectors = eigh(k*k*mass[sub]-stiff[sub], longitudinal[sub])
@@ -119,7 +151,7 @@ def _aperture_modes(sim, source, axis, frequencies, indices):
         p = p[expand]
         p /= p[np.argmax(abs(p))]
         effective.append(np.sqrt(beta2[j])/k)
-        profiles.append(np.interp(edges, nodes, p))
+        profiles.append((evaluation*p[local_nodes]).sum(axis=1))
         if source.get("_preview_modes"):
             from matplotlib import pyplot as plt
             fig, ax = plt.subplots()
@@ -137,6 +169,9 @@ def _aperture_modes(sim, source, axis, frequencies, indices):
 
 def _modal_loads(sim, source, rows, sampled):
     axis = 0 if source["kind"] == "waveguide-x" else 1
+    # A legacy single-panel P1 aperture needs an interior FEM degree of freedom.
+    if source.get("port_order", 1) == 1 and len(source["locations"]) == 1:
+        source["locations"] = sim._line_load(*source["bounds"], modal=True)
     segments = source["locations"]
     if source["broadband"]:
         freqs, indices = validate_frequency_mode_pairs(source["frequency_mode_pairs"],
@@ -145,14 +180,15 @@ def _modal_loads(sim, source, rows, sampled):
         high, low = source["f_max"], source["f_min"]
         freqs = np.array([high if low is None else (low+high)/2])
         indices = [source["mode_index"]]
-    modes, neff, cells, lengths = _aperture_modes(sim, source, axis, freqs, indices)
-    # Two Gauss points integrate the P1 test function times the P1 port profile.
-    xi = np.array([.5-.5/np.sqrt(3.), .5+.5/np.sqrt(3.)])
-    p = ((1-xi)*modes[:, :-1, None]+xi*modes[:, 1:, None]).reshape(len(freqs), -1)
-    q = p*neff[:, None]/np.repeat(sim.relative[cells, axis+1], 2)
-    p[:, np.repeat(sim.wall[cells] != 0, 2)] = 0.
-    q[:, np.repeat(sim.wall[cells] != 0, 2)] = 0.
-    weights = np.repeat(lengths/2, 2)
+    xi, quadrature = interval_quadrature(max(source.get("port_order", 1), sim.mesh.basis.order))
+    nquad = len(xi)
+    p, neff, cells, lengths = _aperture_modes(sim, source, axis, freqs, indices, xi)
+    live_cells = np.maximum(cells, 0)
+    q = p*neff[:, None]/np.repeat(sim.relative[live_cells, axis+1], nquad)
+    blocked = np.repeat((cells < 0) | (sim.wall[live_cells] != 0), nquad)
+    p[:, blocked] = 0.
+    q[:, blocked] = 0.
+    weights = (lengths[:,None]*quadrature).ravel()
     source["aperture"] = np.sum(p[0]*q[0]*weights)
     source["n_eff"] = float(neff[0])
     source["mode_positions"] = (np.cumsum(lengths)[:, None]-lengths[:, None]*(1-xi)).ravel()
@@ -165,18 +201,20 @@ def _modal_loads(sim, source, rows, sampled):
             magnetic_time_offset=0.)
         scalar, flux = data["electric"], data["magnetic"]
         source.update(broadband_frequencies=freqs, broadband_mode_indices=indices,
+                      broadband_interpolated_frequencies=data["interpolated_frequencies"],
                       broadband_n_effs=neff, broadband_reference_drive=data["reference"],
                       modal_weights=weights, modal_scalar=p, modal_flux=q)
     offset = sum(map(len, sampled))
     for i, (cell, midpoint, length) in enumerate(segments):
-        if sim.wall[cell]:
+        if cell < 0 or sim.wall[cell]:
             continue
         for a, x in enumerate(xi):
             vertex = midpoint + (x-.5)*length*sim.mesh.grad[cell, :, 1-axis]
-            load = 3*(4*vertex-1)*length*.5*sim.c0/sim.mesh.volume[cell]
-            position = 2*i+a
+            load = (sim.mesh.basis.inverse_mass @ sim.mesh.basis.values(vertex)
+                    * length*quadrature[a]*sim.c0/sim.mesh.volume[cell])
+            position = nquad*i+a
             for component in (0, axis+1):
-                rate = np.zeros((3, 3))
+                rate = np.zeros((len(load), 3))
                 rate[:, component] = load/sim.relative[cell, component]
                 if source["broadband"]:
                     data = flux[:, position] if component == 0 else scalar[:, position]

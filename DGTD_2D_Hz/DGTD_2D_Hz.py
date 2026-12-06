@@ -3,7 +3,7 @@ from DGTD_common.planar import Planar
 
 
 class DGTD_2D_Hz(Planar):
-    """Triangular nodal P1 Maxwell solver for TEz polarization."""
+    """Triangular nodal Maxwell solver for TEz polarization."""
     suggest_dx_dt = staticmethod(FDTD_2D_Hz.suggest_dx_dt)
     show_FF = FDTD_2D_Hz.show_FF
     plot_fft_results = FDTD_2D_Hz.plot_fft_results

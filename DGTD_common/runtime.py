@@ -78,8 +78,9 @@ class CUDA:
 def advance(sim, plan, state, source_data, probe_cells, weights, stride, history, progress,
             pole_offsets, pole_params, pole_state):
     ticks, cell_groups, face_groups, operators = plan
-    ncell, nodes, _ = state.shape
-    m = np.int32(nodes)
+    ncell, nodes, components = state.shape
+    m = np.int32(components)
+    shape_args = (m, np.int32(nodes), np.int32(sim.mesh.basis.faces.shape[1]))
     tick = sim.dt / ticks
     backend = CUDA() if sim.backend == "cuda" else CPU()
     upload = backend.upload
@@ -87,7 +88,7 @@ def advance(sim, plan, state, source_data, probe_cells, weights, stride, history
         try:
             u = upload(state)
             slope = upload(np.zeros_like(state))
-            reg = upload(np.zeros((ncell, nodes, nodes-1, 3)))
+            reg = upload(np.zeros((ncell, components, sim.mesh.basis.faces.shape[1], 3)))
             grad, speed, loss, geom, period, links = map(upload, operators)
             pml = np.int32(sim.pml is not None)
             profile = upload(sim.pml if pml else np.zeros(1))
@@ -107,35 +108,35 @@ def advance(sim, plan, state, source_data, probe_cells, weights, stride, history
             if steps and sim.components[0][0] == "Ez" and pole_offsets[-1]:
                 polarization_history = backend.output((steps, ncell, nodes))
                 p_out = upload(np.zeros((ncell, nodes)))
-            samples = backend.output((sim.Nt, len(probe_cells), nodes))
+            samples = backend.output((sim.Nt, len(probe_cells), components))
             final = backend.output(state.shape)
             if pole_offsets[-1]:
                 final_poles = backend.output(pole_state.shape)
             if pml:
                 final_memory = backend.output(sim._pml_memory.shape)
             if len(probe_cells):
-                probe_args = (m, upload(probe_cells), upload(weights), u,
-                              upload(np.zeros((len(probe_cells), nodes))))
+                probe_args = (m, np.int32(nodes), upload(probe_cells), upload(weights), u,
+                              upload(np.zeros((len(probe_cells), components))))
             for step in tqdm(range(sim.Nt), disable=not progress, desc="DGTD"):
                 start = sim.time + step*sim.dt
                 for k in range(ticks):
                     end = k+1
                     for p, ids in cells:
                         if k % p == 0:
-                            backend.launch("cells", len(ids), ids, m, np.int32(0),
+                            backend.launch("cells", len(ids), ids, *shape_args, np.int32(0),
                                            p*tick, start+k*tick, *volume_args)
                     for p, ids in faces:
                         if end % p == 0:
-                            backend.launch("faces", len(ids), ids, m, np.int32(end),
+                            backend.launch("faces", len(ids), ids, *shape_args, np.int32(end),
                                            np.int32(p), tick, start+(end-0.5*p)*tick, *face_args)
                     for p, ids in cells:
                         if end % p == 0:
-                            backend.launch("cells", len(ids), ids, m, np.int32(1),
+                            backend.launch("cells", len(ids), ids, *shape_args, np.int32(1),
                                            p*tick, start+(end-0.5*p)*tick, *volume_args)
                 if history and step % stride == 0:
                     backend.capture(snapshots[step//stride], u)
                     if polarization_history is not None:
-                        backend.launch("polarization", ncell*nodes, m, *pole_args, p_out)
+                        backend.launch("polarization", ncell*nodes, np.int32(nodes), *pole_args, p_out)
                         backend.capture(polarization_history[step//stride], p_out)
                 if len(probe_cells):
                     backend.launch("probes", len(probe_cells), *probe_args)

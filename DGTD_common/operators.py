@@ -1,4 +1,4 @@
-"""Assemble P1 face lifts, impedance traces, and dyadic time-step groups."""
+"""Assemble nodal face lifts, impedance traces, and dyadic time-step groups."""
 import numpy as np
 
 
@@ -27,25 +27,39 @@ def _periodic_faces(mesh, mates, axes):
             mates.flat[i], mates.flat[j] = j, i
 
 
-def assemble(sim, pole_rates):
+def local_steps(sim, pole_rates):
+    """Compute the synchronized interval and each element's dyadic CFL level."""
     mesh = sim.mesh
-    count, m, dim = mesh.nodes.shape
     speed = sim.c0 / sim.relative
     loss = sim.damping
     active = sim.wall == 0
     if not active.any():
         raise ValueError("The mesh contains no propagating elements")
     speed_max = np.sqrt(speed[:, 0] * speed[:, 1:].max(axis=1))
-    # Conservative P1 CFL using volume / total face measure, including losses.
-    rate = speed_max * mesh.face_ratio.sum(axis=1) + loss.max(axis=1) + pole_rates
+    p = mesh.basis.order
+    # Simplex trace inverse bound relative to P1.
+    dim = mesh.points.shape[1]
+    trace_factor = (p+1)*(p+dim)/(2*(1+dim))
+    rate = trace_factor * speed_max * mesh.face_ratio.sum(axis=1) + loss.max(axis=1) + pole_rates
     if sim.pml is not None:
         rate += sim.pml[:, :, 2].max(axis=1)
     limit = 0.45 / rate
     dt = sim._requested_dt or min(limit[active].max(), 0.05/sim.f_max)
-    levels = np.zeros(count, dtype=int)
+    levels = np.zeros(len(active), dtype=int)
     levels[active] = np.maximum(0, np.ceil(np.log2(dt / limit[active]) - 1e-12)).astype(int)
     if levels.max() > 30:
         raise ValueError("dt requires more than 30 local subcycling levels")
+    return float(dt), levels
+
+
+def assemble(sim, pole_rates):
+    mesh = sim.mesh
+    count, nodes, dim = mesh.nodes.shape
+    m = dim+1
+    speed = sim.c0 / sim.relative
+    loss = sim.damping
+    active = sim.wall == 0
+    dt, levels = local_steps(sim, pole_rates)
     ticks = 1 << int(levels.max())
     period = (ticks >> levels).astype(np.int32)
     mates = mesh.mates.copy()
@@ -60,14 +74,17 @@ def assemble(sim, pole_rates):
         normal = mesh.normal[i, j]
         axis = int(np.argmax(abs(normal)))
         bc[i, j] = sim.boundaries[2*axis + int(normal[axis] > 0)]
+    if hasattr(mesh, "face_wall"):
+        tagged = mesh.face_wall != 0
+        bc[tagged] = mesh.face_wall[tagged]
     bc[~exterior] = sim.wall[other[~exterior]]
     other = np.where(bc, c, other)
-    vertices = mesh.face_vertices[f]
-    remote = mesh.face_vertices[np.maximum(mates, 0) % m].copy()
+    vertices = mesh.basis.faces[f]
+    remote = mesh.basis.faces[np.maximum(mates, 0) % m].copy()
     if dim == 2:
         # Compare oriented tangents; also works for translated periodic pairs.
-        edge = mesh.nodes[c, vertices[:, :, 1]] - mesh.nodes[c, vertices[:, :, 0]]
-        remote_edge = mesh.nodes[other, remote[:, :, 1]] - mesh.nodes[other, remote[:, :, 0]]
+        edge = mesh.nodes[c, vertices[:, :, -1]] - mesh.nodes[c, vertices[:, :, 0]]
+        remote_edge = mesh.nodes[other, remote[:, :, -1]] - mesh.nodes[other, remote[:, :, 0]]
         reverse = np.sum(edge * remote_edge, axis=-1) < 0
         remote[reverse] = remote[reverse, ::-1]
     remote = np.where(bc[:, :, None] != 0, vertices, remote)
@@ -75,13 +92,15 @@ def assemble(sim, pole_rates):
     normal = mesh.normal
     def impedance(index):
         return np.sqrt(speed[index, 0] / np.sum(normal**2 * speed[index, 1:], axis=2))
-    # M_K^{-1} R_f^T M_f for the linear simplex basis.
-    inverse_mass = m*((m+1)*np.eye(m) - np.ones((m, m)))
-    face_mass = (np.eye(dim) + np.ones((dim, dim))) / (dim*m)
-    lift = np.stack([inverse_mass[:, v] @ face_mass for v in mesh.face_vertices])
-    lift = mesh.face_ratio[:, :, None, None] * lift
-    geom = np.concatenate((normal, impedance(c)[:, :, None], impedance(other)[:, :, None],
-                           lift.reshape(count, m, m*dim)), axis=2)
+    lift = mesh.face_ratio[:, :, None, None] * mesh.basis.lift
+    right_z = impedance(other)
+    if hasattr(mesh, "face_impedance"):
+        # Zero incoming ghost with exterior impedance Zs gives p* = Zs q*n.
+        surface = mesh.face_impedance > 0
+        right_z[surface] = mesh.face_impedance[surface]
+    geom = np.concatenate((normal, impedance(c)[:, :, None], right_z[:, :, None],
+                           lift.reshape(count, m, -1)), axis=2)
+    deriv = np.einsum("rvj,crd->cvjd", mesh.basis.derivatives, mesh.grad[:,1:])
     face_period = np.minimum(period[:, None], period[other])
     def groups(periods, mask):
         return [(int(p), np.flatnonzero((periods == p) & mask).astype(np.int32))
@@ -90,4 +109,4 @@ def assemble(sim, pole_rates):
     sim.lts_levels = levels
     sim.local_dt = dt / (1 << levels)
     return (ticks, groups(period, active), groups(face_period, np.broadcast_to(active[:, None], mates.shape)),
-            [mesh.grad, speed, loss, geom, period, links.astype(np.int32)])
+            [deriv, speed, loss, geom, period, links.astype(np.int32)])

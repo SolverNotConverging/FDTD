@@ -24,8 +24,7 @@ scattering analysis. Ez and Hz use CPML and conformal PEC cut cells.
 
 The separate [Schwarzschild GR solver](FDTD_2D_GR/README.md) remains available
 through `from FDTD_2D_GR import FDTD_2D_GR`. It uses geometric units and a
-dedicated polar API. The earlier UPML Ez implementation is retained under
-[legacy](legacy/README.md).
+dedicated polar API.
 
 ## Install and build
 
@@ -67,26 +66,10 @@ python -m unittest discover -s tests -t .
 
 The [DGTD example index](DGTD_common/README.md#runnable-examples) includes CUDA, waveguide, scattering, and checkpoint replay examples.
 
-Each solver contains its own `docs/` and `examples/`. Tests are organized under
-[tests](tests/README.md), and benchmark scripts and recorded reports under
-[benchmarks](benchmarks/README.md). Generated results are kept in ignored
+Each solver has an `examples/` directory. Tests are organized under
+[tests](tests/README.md). Generated results are kept in ignored
 `output/` directories. Supplied lecture PDFs are indexed under
 [reference literature](FDTD_common/docs/references/README.md).
-
-## Development branch
-
-The geometry-first general `FDTD_2D` solver and Qt/VTK FDTD Studio GUI are
-maintained on the separate `dev` branch. The established solvers above are also
-available there.
-
-```powershell
-git switch dev
-python -m pip install -r FDTD_2D/requirements.txt
-python -m FDTD_2D.examples.example_general
-```
-
-On `dev`, see `FDTD_2D/README.md` and `FDTD_2D/gui/README.md` for the general
-solver and GUI. Return to the production checkout with `git switch main`.
 
 ## License
 

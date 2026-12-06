@@ -1,9 +1,11 @@
 """Common public operations for the interval, TMz and TEz Maxwell solvers."""
 from dataclasses import replace
+from collections.abc import Mapping
 import operator
 import os
 import pickle
 import tempfile
+import weakref
 
 import numpy as np
 
@@ -26,51 +28,161 @@ def positive(value, name):
     return value
 
 
+class _PendingMesh:
+    """Keep sim.mesh(options) and sim.mesh.nodes compatible before the first build."""
+    def __init__(self, solver):
+        self.solver = solver
+
+    def __call__(self, preset=None, **options):
+        if preset is None and not options and not self.solver._mesh_dirty:
+            return self.solver.mesh
+        return self.solver._mesh_with_options(preset, options)
+
+    def __getattr__(self, name):
+        return getattr(self(), name)
+
+
+_FIELD_NAMES = frozenset(("Ez", "Hx", "Hy", "Hz", "Ex", "Ey", "Dz", "Bx", "By", "Bz", "Dx", "Dy"))
+_MESH_VALUES = _FIELD_NAMES | {"relative", "damping", "wall", "dt", "pml", "z_Ey", "z_Hx",
+                               "_cell_material", "_dispersive", "_pole_state", "_pml_memory"}
+
+
 class Solver:
     eps0 = 8.85e-12
     mu0 = 4e-7 * np.pi
     c0 = 1 / np.sqrt(eps0*mu0)
     eta0 = np.sqrt(mu0/eps0)
 
-    def _initialize(self, mesh, f_max, Nt, dt, backend):
-        self.mesh = mesh
+    def __getattribute__(self, name):
+        if name in _MESH_VALUES and vars(self).get("_mesh_dirty", False):
+            self._configure_mesh()
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        if name in _FIELD_NAMES and vars(self).get("_mesh_dirty", False):
+            self._configure_mesh()
+        object.__setattr__(self, name, value)
+
+    @property
+    def mesh(self):
+        if vars(self).get("_mesh_dirty", False):
+            return _PendingMesh(self)
+        mesh = vars(self)["mesh"]
+        mesh._solver = weakref.ref(self)
+        return mesh
+
+    @mesh.setter
+    def mesh(self, value):
+        vars(self)["mesh"] = value
+
+    def _mesh_with_options(self, preset, options):
+        """Accept FEM-style mesh keywords or a reusable dictionary of the same options."""
+        config = options.pop("config", None)
+        if isinstance(preset, Mapping):
+            if config is not None:
+                raise ValueError("Pass one mesh configuration")
+            config, preset = preset, None
+        if config is not None:
+            if not isinstance(config, Mapping):
+                raise TypeError("mesh config must be a mapping")
+            if preset is not None:
+                options["preset"] = preset
+            duplicates = options.keys() & config.keys()
+            if duplicates:
+                raise ValueError(f"Repeated mesh options: {', '.join(sorted(duplicates))}")
+            return self._configure_mesh(**{**config, **options})
+        return self._configure_mesh(preset, **options)
+
+    def _mesh_resolution(self, preset, resolution, max_element_size, wavelength_elements,
+                         element_order, extents, current):
+        if self.time:
+            raise ValueError("Configure the mesh before advancing the fields")
+        if sum(v is not None for v in (preset, resolution, max_element_size, wavelength_elements)) > 1:
+            raise ValueError("Choose one mesh preset, resolution, max_element_size or wavelength_elements")
+        if preset is not None:
+            density = {"extremely coarse": 8, "extra coarse": 10, "coarser": 12, "coarse": 14,
+                       "normal": 16, "fine": 20, "finer": 24, "extra fine": 32, "extremely fine": 40}
+            name = " ".join(str(preset).lower().replace("_", " ").replace("-", " ").split())
+            if name not in density:
+                raise ValueError(f"Unknown mesh preset {preset!r}")
+            wavelength_elements = density[name]/element_order
+        if wavelength_elements is not None:
+            max_element_size = self.c0/(self.f_max*positive(wavelength_elements, "wavelength_elements"))
+        if max_element_size is not None:
+            size = positive(max_element_size, "max_element_size")
+            return tuple(max(1, int(np.ceil(length/size))) for length in extents)
+        if resolution is None:
+            return current
+        values = np.atleast_1d(resolution)
+        if values.shape != (len(extents),):
+            raise ValueError(f"Expected {len(extents)} resolution value(s)")
+        return tuple(count(v, "resolution") for v in values)
+
+    def _initialize(self, f_max, Nt, dt, backend):
+        self._mesh_dirty = True
         self.f_max = positive(f_max, "f_max")
         self.Nt = count(Nt, "Nt")
         self._requested_dt = None if dt is None else positive(dt, "dt")
         self.time = 0.0
-        cells, m, dim = mesh.nodes.shape
-        self.relative = np.ones((cells, m))
-        self.damping = np.zeros_like(self.relative)
-        self.wall = np.zeros(cells, dtype=np.int32)
         self.materials = {}
         for name in ("vacuum", "PEC", "PMC"):
             self.add_material(name, kind="ordinary" if name == "vacuum" else name)
-        self._cell_material = np.full(cells, self.materials['vacuum'], dtype=object)
         self.periodic = ""
-        self.pml = None
-        self._pml_memory = np.zeros(1)
-        self._dispersive = {}
-        self._pole_state = {}
-        self.boundaries = [self._wall_code("PEC")] * (2*dim)
+        self.boundaries = [self._wall_code("PEC")] * (2*(len(self.components)-1))
         self.sources = []
         self._diagnostic_points = []
         self.monitors = []
         self.monitor_results = []
+        self.config(backend)
+
+    def _allocate_mesh(self, mesh):
+        self._mesh_dirty = False
+        self.mesh = mesh
+        cells, m, dim = mesh.nodes.shape
+        self.relative = np.ones((cells, dim+1))
+        self.damping = np.zeros_like(self.relative)
+        self.wall = np.zeros(cells, dtype=np.int32)
+        self._cell_material = np.full(cells, self.materials['vacuum'], dtype=object)
+        self.pml = None
+        self._pml_memory = np.zeros(1)
+        self._dispersive = {}
+        self._pole_state = {}
         for name, sign in self.components:
             setattr(self, name, np.zeros((cells, m)))
             setattr(self, ("D" if name[0] == "E" else "B")+name[1], np.zeros((cells,m)))
-        self.config(backend)
         self.dt = self._requested_dt or min(0.45/(self.c0*mesh.face_ratio.sum(axis=1)).min(),
                                             0.05/self.f_max)
 
     def state_dict(self):
+        self.mesh()
         return dict(vars(self))
+
+    def plot_mesh(self, *, ax=None, color_by="material", unit="m", show=True):
+        """Draw elements and boundary edges. Use color_by='lts' for local steps in ps.
+
+        Return the Matplotlib (figure, axes). Set show=False to save or compose the plot.
+        """
+        from .plotting import plot_mesh
+        return plot_mesh(self, ax=ax, color_by=color_by, unit=unit, show=show)
 
     def load_state_dict(self, state):
         if not isinstance(state, dict) or any(name not in state for name, _ in self.components):
             raise ValueError("Expected a DGTD state dictionary with matching field components")
         vars(self).clear()
         vars(self).update(state)
+        vars(self).setdefault("_mesh_dirty", False)
+        vars(self).setdefault("element_order", self.mesh.basis.order)
+        if len(self.components) == 3:
+            vars(self).setdefault("_explicit_resolution", True)
+        if len(self.components) == 2 and "_base_nodes" not in state:
+            self._base_nodes = self.mesh.points[:, 0].copy()
+            for source in self.sources:
+                cell, weights, _ = source["locations"][0]
+                source["position"] = float(weights @ self.mesh.nodes[cell, :, 0])
+        if len(self.components) == 2 and "_nominal_nz" not in state:
+            self._nominal_nz = self.Nz
+            self._index_nodes = self._base_nodes
+            self._explicit_grid = self._base_nodes is not None
 
     def has_dispersion(self):
         return bool(self._dispersive)
@@ -123,14 +235,17 @@ class Solver:
         if self.mesh.points.shape[1] == 1:
             # One separate line segment per element keeps both interface traces.
             from matplotlib.collections import LineCollection
-            artist = LineCollection(np.stack((x, fields[0]), axis=-1))
+            perm = np.argsort(self.mesh.basis.barycentric[:,1])
+            x = x[:,perm]
+            artist = LineCollection(np.stack((x, fields[0][:,perm]), axis=-1))
             ax.add_collection(artist)
             ax.set(xlim=(0, self.z_range), ylim=(-limit, limit), xlabel="z (m)", ylabel=name)
             def draw(i):
-                artist.set_segments(np.stack((x, fields[i]), axis=-1))
+                artist.set_segments(np.stack((x, fields[i][:,perm]), axis=-1))
         else:
             nodes = self.mesh.nodes.reshape(-1, 2)
-            tri = Triangulation(*nodes.T, triangles=np.arange(len(nodes)).reshape(-1, 3))
+            ids = np.arange(len(nodes)).reshape(self.mesh.nodes.shape[:2])
+            tri = Triangulation(*nodes.T, triangles=ids[:, self.mesh.basis.display_triangles].reshape(-1,3))
             artist = ax.tripcolor(tri, fields[0].ravel(), shading="gouraud",
                                   cmap="RdBu_r", vmin=-limit, vmax=limit)
             fig.colorbar(artist, ax=ax, label=name)
@@ -220,7 +335,7 @@ class Solver:
         if n == 1:
             self._assign(mask_at(self.mesh.centers), mat)
             return
-        vertices = self.mesh.nodes
+        vertices = self.mesh.points[self.mesh.cells]
         inside = np.zeros(len(vertices), dtype=np.int64)
         if vertices.shape[1] == 2:
             for t in (np.arange(n)+.5)/n:
@@ -310,7 +425,7 @@ class Solver:
         rows = [[] for _ in range(n)]
         from .excitations import advanced_loads, parameters
         sampled = []
-        face_rows = [[] for _ in range(n*m)]
+        face_rows = [[] for _ in range(n*(dim+1))]
         for source in self.sources:
             if source["kind"] in ("sftf", "waveguide-x", "waveguide-y"):
                 advanced_loads(self, source, rows, face_rows, sampled)
@@ -319,9 +434,9 @@ class Solver:
             for cell, weights, measure in source["locations"]:
                 if self.wall[cell]:
                     raise ValueError("Source intersects a conducting element")
-                rate = np.zeros((m, m))
+                rate = np.zeros((m, dim+1))
                 # Inverse element mass acting on the point/line load vector.
-                rate[:, 0] = (m*((m+1)*weights-weights.sum()) * measure * source["amplitude"]
+                rate[:, 0] = ((mesh.basis.inverse_mass @ weights) * measure * source["amplitude"]
                               * self.c0 / (mesh.volume[cell]*self.relative[cell, 0]))
                 if source["directional"]:
                     rate[:, 1] = rate[:, 0]*np.sqrt(self.relative[cell, 0]/self.relative[cell, 1])
@@ -410,7 +525,7 @@ class Solver:
         index = operator.index(index)
         if index < 0 or index in used:
             raise ValueError("Monitor index must be unique and non-negative")
-        if points.shape[1] != self.mesh.points.shape[1]:
+        if points.shape[1] != len(self.components)-1:
             raise ValueError("Monitor dimension must match the mesh")
         self.monitors.append(dict(points=points, index=index, orientation=orientation,
                                   window=window))
