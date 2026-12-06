@@ -51,6 +51,25 @@ sim.run(record_stride=10, progress=False)
 print(sim.REF.shape, sim.TRN.shape, sim.Ey_history.shape)
 ```
 
+## Runnable examples
+
+Run the [1D Debye slab example](../DGTD_1D/examples/DGTD_1D_example.py) with `python -m DGTD_1D.examples.DGTD_1D_example`. It prints the local element time steps, plots probes on either side of the slab, and animates the pulse. Append `--backend cuda` to run it on the GPU.
+
+Both planar packages use the same example names as their FDTD counterparts. Run them from the repository root, for example `python -m DGTD_2D_Ez.examples.Example_4_Farfield` or `python -m DGTD_2D_Hz.examples.Example_5_Broadband_Waveguide_Source`.
+
+| Example | TMz | TEz |
+|---|---|---|
+| Excite a lossy disk and save snapshots | [Simple source](../DGTD_2D_Ez/examples/Example_1_Simple_Source.py) | [Simple source](../DGTD_2D_Hz/examples/Example_1_Simple_Source.py) |
+| Sample total and scattered fields around a PEC cylinder | [TF/SF](../DGTD_2D_Ez/examples/Example_2_TFSF_Source.py) | [TF/SF](../DGTD_2D_Hz/examples/Example_2_TFSF_Source.py) |
+| Launch a mode and compare upstream and downstream probes | [Waveguide](../DGTD_2D_Ez/examples/Example_3_Waveguide_Source.py) | [Waveguide](../DGTD_2D_Hz/examples/Example_3_Waveguide_Source.py) |
+| Compute angular scattering patterns at 4 and 5 GHz | [Far field](../DGTD_2D_Ez/examples/Example_4_Farfield.py) | [Far field](../DGTD_2D_Hz/examples/Example_4_Farfield.py) |
+| Compare single-frequency and broadband modal excitation | [Broadband port](../DGTD_2D_Ez/examples/Example_5_Broadband_Waveguide_Source.py) | [Broadband port](../DGTD_2D_Hz/examples/Example_5_Broadband_Waveguide_Source.py) |
+| Compare transmitted power at two planes | [Flux](../DGTD_2D_Ez/examples/Flux_Test_Ez.py) | [Flux](../DGTD_2D_Hz/examples/Flux_Test_Hz.py) |
+| Run the disk example with CUDA and inspect the LTS levels | [GPU](../DGTD_2D_Ez/examples/example_gpu.py) | [GPU](../DGTD_2D_Hz/examples/example_gpu.py) |
+| Replay the simple-source checkpoint | [Animation](../DGTD_2D_Ez/examples/Animation.py) | [Animation](../DGTD_2D_Hz/examples/Animation.py) |
+
+Run `Example_1_Simple_Source` before `Animation` for the same polarization. Each simple-source run writes `output/<solver>/simple_source.pkl` under the current directory.
+
 ## Mesh, materials and sampling
 
 Lengths are in metres, time is in seconds, and H is normalized by the free-space impedance as in the Cartesian solvers. Each component has shape `(element_count, local_node_count)`. Intervals have two local nodes and triangles have three. An interface vertex has a separate trace in each adjacent element. Set initial fields directly using `sim.mesh.nodes` for the coordinates.

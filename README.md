@@ -57,10 +57,15 @@ python -m FDTD_1D.examples.FDTD_1D_example
 python -m FDTD_2D_Ez.examples.Example_1_Simple_Source
 python -m FDTD_2D_Hz.examples.Example_1_Simple_Source
 python -m FDTD_3D.examples.Example_3D --no-show
+python -m DGTD_1D.examples.DGTD_1D_example
+python -m DGTD_2D_Ez.examples.Example_1_Simple_Source
+python -m DGTD_2D_Hz.examples.Example_1_Simple_Source
 
 $env:MPLBACKEND = 'Agg'
 python -m unittest discover -s tests -t .
 ```
+
+The [DGTD example index](DGTD_common/README.md#runnable-examples) includes CUDA, waveguide, scattering, and checkpoint replay examples.
 
 Each solver contains its own `docs/` and `examples/`. Tests are organized under
 [tests](tests/README.md), and benchmark scripts and recorded reports under
