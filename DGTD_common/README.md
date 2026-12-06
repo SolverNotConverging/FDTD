@@ -57,6 +57,8 @@ Run the [1D Debye slab example](../DGTD_1D/examples/DGTD_1D_example.py) with `py
 
 Both planar packages use the same example names as their FDTD counterparts. Run them from the repository root, for example `python -m DGTD_2D_Ez.examples.Example_4_Farfield` or `python -m DGTD_2D_Hz.examples.Example_5_Broadband_Waveguide_Source`.
 
+Each script displays the time-domain field animation. For a desktop Python environment that only has the Agg backend, install a windowing backend with `python -m pip install PyQt6`. The broadband comparison animates its broadband run. In the far-field examples, close the animation window to see the angular scattering pattern.
+
 | Example | TMz | TEz |
 |---|---|---|
 | Excite a lossy disk and save snapshots | [Simple source](../DGTD_2D_Ez/examples/Example_1_Simple_Source.py) | [Simple source](../DGTD_2D_Hz/examples/Example_1_Simple_Source.py) |
