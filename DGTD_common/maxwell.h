@@ -34,150 +34,165 @@ DG_INLINE void pole_increment(const double *param, const double *pj, double h,
     }
 }
 
-DG_INLINE void volume(int cell, int m, int nodes, int trace, int commit, double h, double time,
-        double *u, double *slope, double *reg, const double *grad,
-        const double *speed, const double *loss, const double *face_geom,
-        const int *starts, const double *sources, const double *table, int pml, const double *profile,
-        double *memory, double *memory_slope, const int *pole_offsets,
-        const double *pole_params, double *poles) {
-    int dim = m-1, dofs = nodes*m;
-    u += cell*dofs;
-    slope += cell*dofs;
-    speed += cell*m;
-    loss += cell*m;
-    grad += cell*nodes*nodes*dim;
-    /* P4 triangles have at most 15 nodes and 3 components. */
-    double state[45], rhs[45];
-    if (pml) {
-        profile += cell*dim*3;
-        memory += cell*nodes*dim*2;
-        memory_slope += cell*nodes*dim*2;
-    }
-    for (int j=0; j<dofs; ++j)
-        state[j] = commit ? u[j] + 0.5*h*slope[j] : u[j];
-    for (int j=0; j<dofs; ++j)
-        rhs[j] = -loss[j%m]*state[j];
-    for (int v=0; v<nodes; ++v)
-        for (int d=0; d<dim; ++d) {
-            double divergence = 0.0, gradient = 0.0;
-            for (int i=0; i<nodes; ++i) {
-                double D = grad[(v*nodes+i)*dim+d];
-                divergence += D*state[i*m+1+d];
-                gradient += D*state[i*m];
-            }
-            for (int k=0; k<2; ++k) {
-                int j = v*m + (k ? 1+d : 0);
-                double derivative = k ? -speed[1+d]*gradient : -speed[0]*divergence;
-                if (pml) {
-                    int a = (v*dim+d)*2+k;
-                    double psi = memory[a] + (commit ? 0.5*h*memory_slope[a] : 0.0);
-                    double rate = profile[3*d+1]*derivative - profile[3*d+2]*psi;
-                    if (commit) memory[a] += h*rate;
-                    else memory_slope[a] = rate;
-                    derivative = profile[3*d]*derivative + psi;
-                }
-                rhs[j] += derivative;
-            }
-        }
-    for (int i=starts[cell]; i<starts[cell+1]; ++i) {
-        const double *s = sources + i*(4+dofs);
-        double amplitude;
-        if (s[1] < 0.0) {
-            double t = (time-s[0])/(-s[1]);
-            int n = (int)s[3];
-            if (t < 0.0 || t >= n) continue;
-            int index = (int)t;
-            const double *samples = table+(int)s[2];
-            double next = index+1 < n ? samples[index+1] : 0.0;
-            amplitude = samples[index]+(t-index)*(next-samples[index]);
-        } else {
-            amplitude = drive(time, s);
-        }
-        for (int j=0; j<dofs; ++j) rhs[j] += amplitude*s[4+j];
-    }
-    int begin = pole_offsets[cell], stop = pole_offsets[cell+1];
-    if (!commit) {
-        for (int i=begin; i<stop; ++i) {
-            const double *param = pole_params+6*i;
-            int component = (int)param[0];
-            for (int v=0; v<nodes; ++v) {
-                int j = v*m+component;
-                const double *pj = poles+(i*nodes+v)*2;
-                double current = param[1] == 0.0 ? (param[2]*u[j]-pj[0])/param[3] : pj[1];
-                rhs[j] -= param[5]*current;
-            }
-        }
-        for (int j=0; j<dofs; ++j) slope[j] = rhs[j];
-        return;
-    }
-    double old[45];
-    if (begin < stop) for (int j=0; j<dofs; ++j) old[j] = u[j];
-    for (int j=0; j<dofs; ++j) u[j] += h*rhs[j];
-    for (int f=0; f<m; ++f) {
-        int face = cell*m+f;
-        const double *geom = face_geom + face*(dim+2+nodes*trace);
-        double *flux = reg + face*trace*3;
-        for (int v=0; v<nodes; ++v)
-            for (int a=0; a<trace; ++a) {
-                double lift = geom[dim+2+v*trace+a];
-                if (!pml) {
-                    u[v*m] += speed[0]*lift*flux[3*a];
-                    for (int d=0; d<dim; ++d)
-                        u[v*m+1+d] += speed[1+d]*geom[d]*lift*flux[3*a+1];
-                } else {
-                    for (int d=0; d<dim; ++d) {
-                        double scalar = speed[0]*lift*(d ? flux[3*a]-flux[3*a+2] : flux[3*a+2]);
-                        double vector = speed[1+d]*geom[d]*lift*flux[3*a+1];
-                        u[v*m] += profile[3*d]*scalar;
-                        u[v*m+1+d] += profile[3*d]*vector;
-                        memory[(v*dim+d)*2] += profile[3*d+1]*scalar;
-                        memory[(v*dim+d)*2+1] += profile[3*d+1]*vector;
-                    }
-                }
-            }
-        for (int j=0; j<trace*3; ++j) flux[j] = 0.0;
-    }
-    if (begin < stop) {
-        double coeff[3] = {0.0}, bias[45] = {0.0}, mean[45];
-        for (int i=begin; i<stop; ++i) {
-            const double *param = pole_params+6*i;
-            int comp = (int)param[0];
-            double a, b;
-            for (int v=0; v<nodes; ++v) {
-                pole_increment(param, poles+(i*nodes+v)*2, h, &a, &b);
-                bias[v*m+comp] += param[5]*b;
-            }
-            coeff[comp] += param[5]*a;
-        }
-        for (int j=0; j<dofs; ++j) {
-            mean[j] = (old[j]+u[j]-bias[j])/(2.0+coeff[j%m]);
-            if (coeff[j%m] != 0.0) u[j] = 2.0*mean[j]-old[j];
-        }
-        for (int i=begin; i<stop; ++i) {
-            const double *param = pole_params+6*i;
-            for (int v=0; v<nodes; ++v) {
-                double *pj = poles+(i*nodes+v)*2, a, b;
-                pole_increment(param, pj, h, &a, &b);
-                double increment = a*mean[v*m+(int)param[0]]+b;
-                pj[0] += increment;
-                if (param[1] != 0.0) pj[1] = 2.0*(increment/h)-pj[1];
-            }
-        }
-    }
+/* Affine elements share reference differentiation and lift matrices. Only
+   the inverse Jacobian and face measures vary from element to element. */
+struct CellData {
+    double *u, *slope, *reg;
+    const double *ref, *metric, *lift, *speed, *loss, *geom;
+    const int *starts;
+    const double *sources, *table;
+    const double *profile;
+    double *memory, *memory_slope;
+    const int *pole_offsets;
+    const double *pole_params;
+    double *poles;
+};
+
+DG_INLINE double source_value(double time, const double *s, const double *table) {
+    if (s[1] >= 0.0) return drive(time, s);
+    double t = (time-s[0])/(-s[1]);
+    int n = (int)s[3];
+    if (t < 0.0 || t >= n) return 0.0;
+    int index = (int)t;
+    const double *samples = table+(int)s[2];
+    double next = index+1 < n ? samples[index+1] : 0.0;
+    return samples[index]+(t-index)*(next-samples[index]);
 }
 
-DG_INLINE void surface(int face, int m, int nodes, int trace, int end, int span, double tick, double time,
+/* Each invocation owns one node, including its PML and constitutive state.
+   All nodes read the same immutable midpoint state and integrated fluxes. */
+template<int M, int N, int T, bool Commit, bool Pml>
+DG_INLINE void volume_node(int cell, int v, double h, double time,
+        const CellData &a, const double *state) {
+    const int D = M-1;
+    const int node = cell*N+v;
+    const double *metric = a.metric+cell*D*D;
+    const double *speed = a.speed+cell*M;
+    const double *loss = a.loss+cell*M;
+    double rhs[M];
+    for (int j=0; j<M; ++j) rhs[j] = -loss[j]*state[v*M+j];
+    // Differentiate on the reference element, then apply the affine map.
+    // The scalar field's reference derivatives serve every physical axis.
+    double reference_grad[D][M] = {};
+    for (int r=0; r<D; ++r)
+        for (int i=0; i<N; ++i) {
+            double weight = a.ref[(v*N+i)*D+r];
+            for (int j=0; j<M; ++j)
+                reference_grad[r][j] += weight*state[i*M+j];
+        }
+    for (int d=0; d<D; ++d) {
+        double divergence = 0.0, gradient = 0.0;
+        for (int r=0; r<D; ++r) {
+            divergence += metric[r*D+d]*reference_grad[r][1+d];
+            gradient += metric[r*D+d]*reference_grad[r][0];
+        }
+        double deriv[2] = {-speed[0]*divergence, -speed[1+d]*gradient};
+        if (Pml) {
+            const double *profile = a.profile+(cell*D+d)*3;
+            for (int k=0; k<2; ++k) {
+                int idx = (node*D+d)*2+k;
+                double psi = a.memory[idx] + (Commit ? 0.5*h*a.memory_slope[idx] : 0.0);
+                double rate = profile[1]*deriv[k] - profile[2]*psi;
+                if (Commit) a.memory[idx] += h*rate;
+                else a.memory_slope[idx] = rate;
+                deriv[k] = profile[0]*deriv[k]+psi;
+            }
+        }
+        rhs[0] += deriv[0];
+        rhs[1+d] += deriv[1];
+    }
+    for (int i=a.starts[cell]; i<a.starts[cell+1]; ++i) {
+        const double *s = a.sources+i*(4+N*M);
+        double amplitude = source_value(time, s, a.table);
+        for (int j=0; j<M; ++j) rhs[j] += amplitude*s[4+v*M+j];
+    }
+    int begin = a.pole_offsets[cell], stop = a.pole_offsets[cell+1];
+    double *u = a.u+node*M;
+    if (!Commit) {
+        for (int i=begin; i<stop; ++i) {
+            const double *param = a.pole_params+6*i;
+            int j = (int)param[0];
+            const double *pj = a.poles+(i*N+v)*2;
+            double current = param[1] == 0.0 ? (param[2]*u[j]-pj[0])/param[3] : pj[1];
+            rhs[j] -= param[5]*current;
+        }
+        for (int j=0; j<M; ++j) a.slope[node*M+j] = rhs[j];
+        return;
+    }
+    double next[M];
+    for (int j=0; j<M; ++j) next[j] = u[j]+h*rhs[j];
+    // For this upwind flux pL - p* = -ZL (qL - q*). The left
+    // impedance is constant over the face and its local time interval,
+    // so both corrections use one integrated normal-flux register.
+    constexpr int channels = Pml ? 2 : 1;
+    for (int f=0; f<M; ++f) {
+        int face = cell*M+f;
+        const double *geom = a.geom+face*(D+4);
+        const double *flux = a.reg+face*T*channels;
+        const double *lift = a.lift+(f*N+v)*T;
+        double jump = 0.0, xjump = 0.0;
+        for (int q=0; q<T; ++q) {
+            jump += lift[q]*flux[channels*q];
+            if (Pml) xjump += lift[q]*flux[channels*q+1];
+        }
+        jump *= geom[D+2];
+        double pressure = -geom[D]*jump;
+        if (Pml) xjump *= geom[D+2];
+        else next[0] += speed[0]*jump;
+        for (int d=0; d<D; ++d) {
+            double vector = speed[1+d]*geom[d]*pressure;
+            if (Pml) {
+                const double *profile = a.profile+(cell*D+d)*3;
+                double scalar = speed[0]*(d ? jump-xjump : xjump);
+                int idx = (node*D+d)*2;
+                next[0] += profile[0]*scalar;
+                next[1+d] += profile[0]*vector;
+                a.memory[idx] += profile[1]*scalar;
+                a.memory[idx+1] += profile[1]*vector;
+            } else {
+                next[1+d] += vector;
+            }
+        }
+    }
+    if (begin < stop) {
+        double coeff[M] = {}, bias[M] = {}, mean[M];
+        for (int i=begin; i<stop; ++i) {
+            const double *param = a.pole_params+6*i;
+            double k, b;
+            pole_increment(param, a.poles+(i*N+v)*2, h, &k, &b);
+            int j = (int)param[0];
+            coeff[j] += param[5]*k;
+            bias[j] += param[5]*b;
+        }
+        for (int j=0; j<M; ++j) {
+            mean[j] = (u[j]+next[j]-bias[j])/(2.0+coeff[j]);
+            if (coeff[j] != 0.0) next[j] = 2.0*mean[j]-u[j];
+        }
+        for (int i=begin; i<stop; ++i) {
+            const double *param = a.pole_params+6*i;
+            double *pj = a.poles+(i*N+v)*2, k, b;
+            pole_increment(param, pj, h, &k, &b);
+            double increment = k*mean[(int)param[0]]+b;
+            pj[0] += increment;
+            if (param[1] != 0.0) pj[1] = 2.0*(increment/h)-pj[1];
+        }
+    }
+    for (int j=0; j<M; ++j) u[j] = next[j];
+}
+
+template<int m, int nodes, int trace, bool pml>
+DG_INLINE void surface(int face, int end, int span, double tick, double time,
         const double *u, const double *slope, double *reg, const int *period,
-        const int *links, const double *geometry, int pml,
+        const int *links, const double *geometry,
         const int *starts, const double *sources) {
     int dim = m-1, left = face/m;
     const int *link = links + face*(2+2*trace);
     int right = link[0], bc = link[1];
-    const double *g = geometry + face*(dim+2+nodes*trace);
-    double zl = g[dim], zr = g[dim+1], h = span*tick;
+    const double *g = geometry + face*(dim+4);
+    double zr = g[dim+1], h = span*tick;
     /* Distance from each predictor origin to this face interval's midpoint. */
-    double tl = (((end-1)%period[left])+1-0.5*span)*tick;
-    double tr = (((end-1)%period[right])+1-0.5*span)*tick;
+    double tl = (((end-1)&(period[left]-1))+1-0.5*span)*tick;
+    double tr = (((end-1)&(period[right]-1))+1-0.5*span)*tick;
     for (int a=0; a<trace; ++a) {
         int l = (left*nodes+link[2+a])*m, r = (right*nodes+link[2+trace+a])*m;
         double pl = u[l]+tl*slope[l], ql = 0.0;
@@ -200,16 +215,15 @@ DG_INLINE void surface(int face, int m, int nodes, int trace, int end, int span,
         if (bc == 2) { pr = pl; qr = -ql; }
         if (bc == 3) { pr = 0.0; qr = 0.0; }
         double dp = pl-pr, dq = ql-qr;
-        double *out = reg + (face*trace+a)*3;
-        double qjump = (zr*dq-dp)/(zl+zr);
+        double *out = reg + (face*trace+a)*(1+pml);
+        double qjump = (zr*dq-dp)*g[dim+3];
         out[0] += h*qjump;       /* qL - q* */
-        out[1] += h*zl*(dp-zr*dq)/(zl+zr);    /* pL - p* */
         if (pml) {
             /* Average the tangential q trace and upwind its normal trace.
                Split n.(qL-q*) by Cartesian derivative for the PML memories. */
             double qxjump = (u[l+1]+tl*slope[l+1]) - (u[r+1]+tr*slope[r+1])-incident_x;
             double tangent = bc ? 0.0 : 0.5*(qxjump-g[0]*dq);
-            out[2] += h*g[0]*(tangent+g[0]*qjump);
+            out[1] += h*g[0]*(tangent+g[0]*qjump);
         }
     }
 }

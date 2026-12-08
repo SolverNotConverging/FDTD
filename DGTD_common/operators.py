@@ -70,10 +70,10 @@ def assemble(sim, pole_rates):
     other = np.maximum(mates, 0) // m
     bc = np.zeros_like(mates)
     exterior = mates < 0
-    for i, j in zip(*np.where(exterior)):
-        normal = mesh.normal[i, j]
-        axis = int(np.argmax(abs(normal)))
-        bc[i, j] = sim.boundaries[2*axis + int(normal[axis] > 0)]
+    normals = mesh.normal[exterior]
+    axis = np.argmax(abs(normals), axis=1)
+    positive = normals[np.arange(len(axis)), axis] > 0
+    bc[exterior] = np.asarray(sim.boundaries)[2*axis + positive]
     if hasattr(mesh, "face_wall"):
         tagged = mesh.face_wall != 0
         bc[tagged] = mesh.face_wall[tagged]
@@ -92,15 +92,17 @@ def assemble(sim, pole_rates):
     normal = mesh.normal
     def impedance(index):
         return np.sqrt(speed[index, 0] / np.sum(normal**2 * speed[index, 1:], axis=2))
-    lift = mesh.face_ratio[:, :, None, None] * mesh.basis.lift
     right_z = impedance(other)
     if hasattr(mesh, "face_impedance"):
         # Zero incoming ghost with exterior impedance Zs gives p* = Zs q*n.
         surface = mesh.face_impedance > 0
         right_z[surface] = mesh.face_impedance[surface]
-    geom = np.concatenate((normal, impedance(c)[:, :, None], right_z[:, :, None],
-                           lift.reshape(count, m, -1)), axis=2)
-    deriv = np.einsum("rvj,crd->cvjd", mesh.basis.derivatives, mesh.grad[:,1:])
+    left_z = impedance(c)
+    # Face records hold normal, left/right impedance, face measure divided
+    # by volume, and the reciprocal impedance sum for the upwind flux.
+    geom = np.concatenate((normal, left_z[:, :, None], right_z[:, :, None],
+                           mesh.face_ratio[:, :, None], (1/(left_z+right_z))[:, :, None]), axis=2)
+    deriv = np.stack(mesh.basis.derivatives, axis=-1)
     face_period = np.minimum(period[:, None], period[other])
     def groups(periods, mask):
         return [(int(p), np.flatnonzero((periods == p) & mask).astype(np.int32))
@@ -109,4 +111,4 @@ def assemble(sim, pole_rates):
     sim.lts_levels = levels
     sim.local_dt = dt / (1 << levels)
     return (ticks, groups(period, active), groups(face_period, np.broadcast_to(active[:, None], mates.shape)),
-            [deriv, speed, loss, geom, period, links.astype(np.int32)])
+            [deriv, mesh.grad[:, 1:], mesh.basis.lift, speed, loss, geom, period, links.astype(np.int32)])

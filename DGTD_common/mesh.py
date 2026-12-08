@@ -16,9 +16,20 @@ def rectangle(x_range, y_range, nx, ny, path=None, shapes=(), tolerance=None):
         # Isolate it so redirected FDTD progress streams remain usable.
         with TemporaryDirectory() as folder:
             output = Path(folder)/"mesh.npz"
-            subprocess.run([sys.executable, __file__, str(x_range), str(y_range),
-                            str(nx), str(ny), str(path) if path is not None else "",
-                            str(output)], input=json.dumps([shapes, tolerance]), text=True, check=True)
+            python = Path(sys.executable)
+            # Windows venv launchers start a second interpreter. Use the GUI
+            # launcher when available so that child also runs without a console.
+            if python.name.lower() == "python.exe" and python.with_name("pythonw.exe").is_file():
+                python = python.with_name("pythonw.exe")
+            command = [python, __file__, str(x_range), str(y_range), str(nx), str(ny),
+                       str(path) if path is not None else "", str(output)]
+            try:
+                subprocess.run(command, input=json.dumps([shapes, tolerance]), text=True, check=True,
+                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            except subprocess.CalledProcessError as exc:
+                if sys.stderr is not None:
+                    sys.stderr.write(exc.stderr or exc.stdout or "")
+                raise
             with np.load(output) as data:
                 return tuple(data[key] for key in data.files)
     return _gmsh_mesh(x_range, y_range, nx, ny, path, shapes, tolerance)

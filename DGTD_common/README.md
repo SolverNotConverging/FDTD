@@ -112,7 +112,9 @@ Supplied meshes retain their connectivity. Supply fitted edges around conductors
 
 Both native backends use the selected spatial order, a time-linear local predictor, a midpoint volume update, and an impedance-weighted upwind Maxwell flux. The CFL limit includes the element order. Each face uses the finer of its neighboring clocks. The solver evaluates both predicted traces at the same substep midpoint and accumulates the time-integrated correction until each neighbor advances. The element mass inverse and face mass matrix at the selected order lift the corrections into the element.
 
-The GPU keeps fields, predictors, face registers, source parameters, mesh data, and PML memory on the device throughout the run. Kernels and asynchronous transfers share one nonblocking stream. Snapshots and monitor samples go to preallocated pinned host arrays. One completion fence makes the results readable when `run` returns. Use `record_stride` or `is_include_history=False` to limit pinned host memory. The latter keeps monitors enabled. The CUDA progress bar counts submitted output steps.
+Both backends share one set of reference differentiation and lift matrices across the mesh. The Cython backend selects compiled kernels for the element order and advances each local subcycle outside the Python interpreter. Large tiers use OpenMP. Set `OMP_NUM_THREADS` before starting Python to limit the worker count. Windows and Linux builds enable OpenMP by default. Set `DGTD_OPENMP=0` for a serial build, or `DGTD_OPENMP=1` to opt in on macOS with an OpenMP-capable compiler. Use `build_ext --inplace --force` when changing the build setting.
+
+The GPU keeps fields, predictors, face registers, source parameters, mesh data, and PML memory on the device throughout the run. Groups of CUDA threads share an element's predicted state and update its nodes in parallel. Repeated steps can replay a CUDA graph on one nonblocking stream. Snapshots go directly to pinned host arrays. Graph replay batches monitor samples in a bounded device buffer, including the final partial batch. One completion fence makes the results readable when `run` returns. Use `record_stride` or `is_include_history=False` to limit pinned host memory. The latter keeps monitors enabled. The CUDA progress bar counts submitted output steps.
 
 The first recorded sample is at the end of the first output step. `sample_times`, `history_times` and each monitor's `time` array carry the timestamps. Subsequent calls to `run` continue from the current fields and time. `save(path)` and `load(path)` support restart at synchronized times. `show_animation()` displays the scalar field on its element mesh.
 
@@ -129,3 +131,9 @@ python -m unittest tests.dgtd.test_maxwell -v
 ```
 
 The tests cover graded-mesh conservation and convergence, dielectric Fresnel coefficients, both 2D cavity polarizations, PML reflection, analytical dispersive relaxation, Gmsh import, checkpoint continuation, TF/SF leakage, port propagation direction and cutoff, far-field directionality, and hardware CPU/CUDA agreement.
+
+To benchmark both backends on fixed interval and triangle meshes, run the following from the repository root. The benchmark reports median wall time for five complete `run()` calls after a warm-up for each case. It includes operator assembly, transfers and monitor sampling. Mesh construction and field histories are excluded.
+
+```sh
+python -m tests.dgtd.benchmark --backend both --large
+```

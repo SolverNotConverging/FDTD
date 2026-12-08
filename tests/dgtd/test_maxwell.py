@@ -451,3 +451,35 @@ class Maxwell(unittest.TestCase):
                                            atol=1e-12, rtol=2e-12)
                 np.testing.assert_allclose(a.calculate_line_monitor_power_fft(3)["power"],
                                            b.calculate_line_monitor_power_fft(3)["power"], atol=1e-17)
+
+    @unittest.skipUnless(os.getenv("FDTD_TEST_REAL_CUDA") == "1", "requires CUDA hardware")
+    def test_cuda_probe_batches_and_continuation(self):
+        points = np.array([[0., 0.], [.1, 0.], [.1, .1], [0., .1]])
+        cells = np.array([[0, 1, 2], [0, 2, 3]])
+        for order in (1, 2):
+            runs = []
+            for backend in ("cpu", "cuda"):
+                sim = DGTD_2D_Ez(.1, .1, 4, 4, 1e9, 3, mesh=(points, cells),
+                                 element_order=order, backend=backend)
+                sim.add_source("point", .04, .05, t0=0.)
+                sim.add_point_monitor(.06, .055)
+                sim.run(progress=False)  # Direct launches for a short run.
+                first = sim.Ez_history.copy()
+                sim.Nt = 133  # Graph replay, a full probe buffer and a partial tail.
+                sim.run(progress=False, is_include_history=False)
+                runs.append((first, sim.Ez.copy(), sim.monitor_results[0]["Ez"].copy()))
+            for cpu, gpu in zip(*runs):
+                np.testing.assert_allclose(cpu, gpu, rtol=2e-12, atol=1e-12)
+            self.assertGreater(np.ptp(runs[1][-1][-5:]), 0.)
+
+    @unittest.skipUnless(os.name == "nt", "Windows mesh worker")
+    def test_windows_mesh_worker_starts_without_console(self):
+        import subprocess
+        from unittest.mock import patch
+        from DGTD_common.mesh import rectangle
+
+        with patch("DGTD_common.mesh.subprocess.run", wraps=subprocess.run) as launch:
+            points, cells = rectangle(.1, .1, 3, 3)
+        self.assertGreater(len(points), 0)
+        self.assertGreater(len(cells), 0)
+        self.assertTrue(launch.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW)

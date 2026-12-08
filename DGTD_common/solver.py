@@ -1,6 +1,7 @@
 """Common public operations for the interval, TMz and TEz Maxwell solvers."""
 from dataclasses import replace
 from collections.abc import Mapping
+from collections import defaultdict
 import operator
 import os
 import pickle
@@ -422,10 +423,10 @@ class Solver:
     def _pack_sources(self):
         mesh = self.mesh
         n, m, dim = mesh.nodes.shape
-        rows = [[] for _ in range(n)]
+        rows = defaultdict(list)
         from .excitations import advanced_loads, parameters
         sampled = []
-        face_rows = [[] for _ in range(n*(dim+1))]
+        face_rows = defaultdict(list)
         for source in self.sources:
             if source["kind"] in ("sftf", "waveguide-x", "waveguide-y"):
                 advanced_loads(self, source, rows, face_rows, sampled)
@@ -441,13 +442,18 @@ class Solver:
                 if source["directional"]:
                     rate[:, 1] = rate[:, 0]*np.sqrt(self.relative[cell, 0]/self.relative[cell, 1])
                 rows[cell].append(np.r_[params, rate.ravel()])
-        starts = np.r_[0, np.cumsum([len(r) for r in rows])].astype(np.int32)
-        flat = [source for row in rows for source in row]
-        face_starts = np.r_[0, np.cumsum([len(r) for r in face_rows])].astype(np.int32)
-        faces = [entry for row in face_rows for entry in row]
-        return (starts, np.array(flat) if flat else np.zeros(1),
-                np.concatenate(sampled) if sampled else np.zeros(1),
-                face_starts, np.array(faces) if faces else np.zeros(1))
+        def pack(rows, size):
+            offsets = np.zeros(size+1, dtype=np.int32)
+            entries = []
+            for index in sorted(rows):
+                offsets[index+1] = len(rows[index])
+                entries.extend(rows[index])
+            np.cumsum(offsets, out=offsets)
+            return offsets, np.array(entries) if entries else np.zeros(1)
+
+        starts, sources = pack(rows, n)
+        face_starts, faces = pack(face_rows, n*(dim+1))
+        return starts, sources, np.concatenate(sampled) if sampled else np.zeros(1), face_starts, faces
 
     def _finish_diagnostics(self, times, samples):
         pass
